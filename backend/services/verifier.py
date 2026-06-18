@@ -1,11 +1,10 @@
 import os
 import json
 from tavily import TavilyClient
-from google import genai
-from google.genai import types
-from backend.models.schemas import ExtractedClaim, VerificationResult, ClaimStatus, Evidence
+from groq import Groq
+from backend.services.schemas import ExtractedClaim, VerificationResult, ClaimStatus, Evidence
 
-MODEL_NAME = "gemini-3.5-flash"
+MODEL_NAME = "llama-3.3-70b-versatile"
 
 def search_for_evidence(query: str) -> list[Evidence]:
     tavily_api_key = os.environ.get("TAVILY_API_KEY")
@@ -49,10 +48,10 @@ def verify_claim(claim: ExtractedClaim) -> VerificationResult:
             explanation="False (no evidence found)."
         )
     
-    # 2. Evaluate with LLM to handle Trap Document logic
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key or api_key == "your_gemini_api_key_here":
-        print("Warning: Missing Gemini API Key. Returning mock evaluation.")
+    # 2. Evaluate with LLM
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key or api_key == "your_groq_api_key_here":
+        print("Warning: Missing Groq API Key. Returning mock evaluation.")
         status = ClaimStatus.FALSE if "99.8%" in claim.claim_text else ClaimStatus.VERIFIED
         return VerificationResult(
             original_claim=claim,
@@ -63,7 +62,7 @@ def verify_claim(claim: ExtractedClaim) -> VerificationResult:
             explanation="Mock explanation due to missing API key."
         )
 
-    client = genai.Client(api_key=api_key)
+    client = Groq(api_key=api_key)
     evidence_text = "\n\n".join([f"Source: {e.source_url}\nDate: {e.publication_date}\nContent: {e.content_snippet}" for e in evidences])
     
     prompt = f"""
@@ -89,15 +88,22 @@ def verify_claim(claim: ExtractedClaim) -> VerificationResult:
     """
     
     try:
-        response = client.models.generate_content(
+        response = client.chat.completions.create(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are a helpful assistant that outputs JSON."
+                },
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ],
             model=MODEL_NAME,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json"
-            )
+            response_format={"type": "json_object"},
         )
         
-        evaluation = json.loads(response.text)
+        evaluation = json.loads(response.choices[0].message.content)
         return VerificationResult(
             original_claim=claim,
             status=ClaimStatus(evaluation.get("status", "UNVERIFIED")),

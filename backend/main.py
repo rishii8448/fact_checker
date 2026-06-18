@@ -1,17 +1,15 @@
 import uuid
 import traceback
-from fastapi import FastAPI, UploadFile, File, BackgroundTasks, Depends, HTTPException
-from sqlalchemy.orm import Session
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from typing import Dict, Any
+from dotenv import load_dotenv
 
-from backend.database import engine, Base, get_db
-from backend.models import domain, schemas
+load_dotenv()
+
 from backend.services.pdf_service import extract_text_from_pdf
 from backend.services.claim_extractor import extract_claims_from_text
 from backend.services.verifier import verify_claim
-
-# Create tables
-Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Fact-Check Agent API")
 
@@ -23,8 +21,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# In-memory storage for jobs since we removed SQLite
+jobs: Dict[str, Any] = {}
+
 def process_document_background(job_id: str, file_bytes: bytes):
-    db: Session = next(get_db())
     try:
         # 1. Extract text
         text = extract_text_from_pdf(file_bytes)
@@ -32,129 +32,87 @@ def process_document_background(job_id: str, file_bytes: bytes):
         # 2. Extract claims
         claims = extract_claims_from_text(text)
         
-        # Save claims to DB
-        for c in claims:
-            db_claim = domain.ClaimRecord(
-                job_id=job_id,
-                claim_text=c.claim_text,
-                claim_type=c.claim_type.value,
-                entities=c.entities,
-                value=c.value,
-                year=c.year
-            )
-            db.add(db_claim)
-        db.commit()
+        jobs[job_id]["total_claims"] = len(claims)
+        jobs[job_id]["claims"] = []
+        jobs[job_id]["status"] = "EXTRACTED"
         
         # 3. Verify each claim
-        db_claims = db.query(domain.ClaimRecord).filter(domain.ClaimRecord.job_id == job_id).all()
-        for idx, db_claim in enumerate(db_claims):
-            extracted_claim = claims[idx]
-            result = verify_claim(extracted_claim)
+        for claim in claims:
+            result = verify_claim(claim)
             
-            # Update DB with result
-            db_claim.status = result.status.value
-            db_claim.confidence_score = result.confidence_score
-            db_claim.correct_value = result.correct_value
-            db_claim.explanation = result.explanation
-            db_claim.evidence_sources = [e.dict() for e in result.evidence_sources]
-            db.commit()
-        
-        # 4. Update Job status
-        job = db.query(domain.Job).filter(domain.Job.id == job_id).first()
-        job.status = "COMPLETED"
-        db.commit()
+            jobs[job_id]["claims"].append({
+                "original_claim": claim.model_dump(),
+                "status": result.status.value,
+                "confidence_score": result.confidence_score,
+                "correct_value": result.correct_value,
+                "explanation": result.explanation,
+                "evidence_sources": [e.model_dump() for e in result.evidence_sources]
+            })
+            jobs[job_id]["verified_count"] = len(jobs[job_id]["claims"])
+            
+        jobs[job_id]["status"] = "COMPLETED"
         
     except Exception as e:
         print(f"Background task failed: {e}")
         traceback.print_exc()
-        job = db.query(domain.Job).filter(domain.Job.id == job_id).first()
-        if job:
-            job.status = "FAILED"
-            db.commit()
-    finally:
-        db.close()
+        if job_id in jobs:
+            jobs[job_id]["status"] = "FAILED"
+            jobs[job_id]["error"] = str(e)
 
-@app.post("/upload", response_model=schemas.UploadResponse)
+@app.post("/api/upload")
 async def upload_document(
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(...),
-    db: Session = Depends(get_db)
+    file: UploadFile = File(...)
 ):
     job_id = str(uuid.uuid4())
     file_bytes = await file.read()
     
-    # Create job in DB
-    new_job = domain.Job(id=job_id, filename=file.filename)
-    db.add(new_job)
-    db.commit()
+    jobs[job_id] = {
+        "job_id": job_id,
+        "filename": file.filename,
+        "status": "PROCESSING",
+        "progress": "0/0",
+        "total_claims": 0,
+        "verified_count": 0,
+        "claims": []
+    }
     
-    # Start background processing
     background_tasks.add_task(process_document_background, job_id, file_bytes)
     
-    return schemas.UploadResponse(
-        job_id=job_id,
-        message="Document uploaded and processing started.",
-        status="PROCESSING"
-    )
+    return {"job_id": job_id, "message": "Document uploaded and processing started."}
 
-@app.get("/status/{job_id}")
-def get_job_status(job_id: str, db: Session = Depends(get_db)):
-    job = db.query(domain.Job).filter(domain.Job.id == job_id).first()
-    if not job:
+@app.get("/api/status/{job_id}")
+def get_job_status(job_id: str):
+    if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     
-    total_claims = db.query(domain.ClaimRecord).filter(domain.ClaimRecord.job_id == job_id).count()
-    verified_claims = db.query(domain.ClaimRecord).filter(domain.ClaimRecord.job_id == job_id, domain.ClaimRecord.status != 'UNVERIFIED').count()
+    job = jobs[job_id]
+    progress = f"{job.get('verified_count', 0)}/{job.get('total_claims', 0)}" if job.get('total_claims', 0) > 0 else "Extracting claims..."
     
     return {
-        "job_id": job.id,
-        "filename": job.filename,
-        "status": job.status,
-        "progress": f"{verified_claims}/{total_claims}" if total_claims > 0 else "Extracting claims..."
+        "job_id": job_id,
+        "filename": job["filename"],
+        "status": job["status"],
+        "progress": progress
     }
 
-@app.get("/report/{job_id}", response_model=schemas.DocumentReport)
-def get_report(job_id: str, db: Session = Depends(get_db)):
-    job = db.query(domain.Job).filter(domain.Job.id == job_id).first()
-    if not job:
+@app.get("/api/report/{job_id}")
+def get_report(job_id: str):
+    if job_id not in jobs:
         raise HTTPException(status_code=404, detail="Job not found")
         
-    db_claims = db.query(domain.ClaimRecord).filter(domain.ClaimRecord.job_id == job_id).all()
+    job = jobs[job_id]
     
-    claims_list = []
-    verified_count = 0
-    inaccurate_count = 0
-    false_count = 0
+    verified_count = sum(1 for c in job["claims"] if c["status"] == "VERIFIED")
+    inaccurate_count = sum(1 for c in job["claims"] if c["status"] == "INACCURATE")
+    false_count = sum(1 for c in job["claims"] if c["status"] == "FALSE")
     
-    for c in db_claims:
-        if c.status == "VERIFIED": verified_count += 1
-        elif c.status == "INACCURATE": inaccurate_count += 1
-        elif c.status == "FALSE": false_count += 1
-        
-        original = schemas.ExtractedClaim(
-            claim_text=c.claim_text,
-            claim_type=c.claim_type,
-            entities=c.entities or [],
-            value=c.value,
-            year=c.year
-        )
-        evidences = [schemas.Evidence(**e) for e in (c.evidence_sources or [])]
-        
-        claims_list.append(schemas.VerificationResult(
-            original_claim=original,
-            status=c.status,
-            confidence_score=c.confidence_score or 0.0,
-            correct_value=c.correct_value,
-            explanation=c.explanation or "",
-            evidence_sources=evidences
-        ))
-        
-    return schemas.DocumentReport(
-        job_id=job.id,
-        filename=job.filename,
-        total_claims=len(claims_list),
-        verified_count=verified_count,
-        inaccurate_count=inaccurate_count,
-        false_count=false_count,
-        claims=claims_list
-    )
+    return {
+        "job_id": job_id,
+        "filename": job["filename"],
+        "total_claims": job["total_claims"],
+        "verified_count": verified_count,
+        "inaccurate_count": inaccurate_count,
+        "false_count": false_count,
+        "claims": job["claims"]
+    }

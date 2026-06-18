@@ -1,51 +1,56 @@
 import os
 import json
-from google import genai
-from google.genai import types
-from backend.models.schemas import ExtractedClaim
+from groq import Groq
+from backend.services.schemas import ExtractedClaim
 
-# Using recommended models, gemini-1.5-pro or 2.0-pro depending on availability.
-MODEL_NAME = "gemini-3.5-flash" 
+MODEL_NAME = "llama-3.3-70b-versatile" 
 
 def extract_claims_from_text(text: str) -> list[ExtractedClaim]:
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key or api_key == "your_gemini_api_key_here":
-        print("Warning: Missing Gemini API Key. Returning mock claims.")
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key or api_key == "your_groq_api_key_here":
+        print("Warning: Missing Groq API Key. Returning mock claims.")
         return [
             ExtractedClaim(claim_text="The Earth revolves around the Sun.", claim_type="Quantitative", entities=["Earth", "Sun"]),
             ExtractedClaim(claim_text="In 2025, over 99.8% of all Fortune 500 CEOs were replaced by artificial intelligence agents.", claim_type="Statistic", entities=["Fortune 500", "AI"], year="2025")
         ]
         
-    client = genai.Client(api_key=api_key)
+    client = Groq(api_key=api_key)
     prompt = f"""
     You are an expert data extractor and fact checker. 
     Analyze the following text and extract all quantitative claims, statistics, percentages, 
     dates, financial numbers, technical metrics, market size claims, rankings, and measurable statements.
     
-    Return the result strictly as a JSON array of objects. Each object should have:
+    Return the result strictly as a JSON object with a single key "claims" containing an array of objects. Each object should have:
     - claim_text (string): The exact quote or tightly paraphrased claim.
     - claim_type (string): e.g., "Statistic", "Percentage", "Financial", "Market Size", "Ranking".
     - entities (array of strings): Key entities or companies involved.
     - value (string): The main numerical value.
     - year (string): The relevant year if mentioned, else null.
     
-    If no claims are found, return [].
+    If no claims are found, return {{"claims": []}}.
     
     TEXT:
     {text}
     """
     
     try:
-        response = client.models.generate_content(
+        response = client.chat.completions.create(
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are a helpful assistant that outputs JSON."
+                },
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ],
             model=MODEL_NAME,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json"
-            )
+            response_format={"type": "json_object"},
         )
         
-        data = json.loads(response.text)
-        claims = [ExtractedClaim(**item) for item in data]
+        data = json.loads(response.choices[0].message.content)
+        claims = [ExtractedClaim(**item) for item in data.get("claims", [])]
         return claims
     except Exception as e:
         print(f"Error extracting claims: {e}")
